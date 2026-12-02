@@ -3,6 +3,7 @@ import { h, nodes, entryLink, errorBox, loading, downloadCSV, rdnValue, claim } 
 import { parseNames, pivotGroups, cellLabel, listHeader, listRows } from './pivot.js';
 import { plural } from './format.js';
 import { gcPeopleWarning } from './catalog.js';
+import { notFoundAdvice } from './notfound.js';
 
 const storageKey = 'ldap-console.bulk.names';
 const maxNames = 200; // directory.MaxBulkNames
@@ -40,18 +41,41 @@ function legend() {
     h('span', null, h('span', { class: 'mark-cell m-primary', 'aria-hidden': 'true' }), 'Default group (AD primary group)'));
 }
 
-// issues sums up names that did not resolve: not-found ones in one line,
-// ambiguous ones each with their candidates to pick from.
-function issues(results, pick) {
-  const missing = results.filter((p) => p.status === 'notFound').map((p) => p.query);
+// notFoundBlock lists names that matched nothing: those with similar
+// accounts each offer them to pick, the rest share one line; then where
+// the console looked and where else they may be.
+function notFoundBlock(rows, pick, info) {
+  if (!rows.length) return null;
+  const similar = rows.filter((p) => p.notFound?.suggestions?.length);
+  const bare = rows.filter((p) => !p.notFound?.suggestions?.length).map((p) => p.query);
+  const elsewhere = [...new Set(rows.flatMap((p) => p.notFound?.elsewhere || []))];
+  const advice = notFoundAdvice(info, { searched: rows[0].notFound?.searched, elsewhere });
+  return h('div', { class: 'pick not-found' }, ...nodes(
+    similar.map((p) => h('div', { class: 'nf-row' },
+      h('div', null, h('b', null, p.query), ' wasn\u2019t found exactly. Did you mean:'),
+      h('ul', null, p.notFound.suggestions.map((o) => h('li', null,
+        h('button', { type: 'button', onclick: () => pick(p.query, o.dn) }, o.name),
+        o.disabled ? h('span', { class: 'status off' }, 'disabled') : null,
+        h('span', { class: 'muted mono' }, o.dn)))))),
+    bare.length ? h('div', { class: 'nf-row' }, h('b', null, bare.join(', ')),
+      bare.length === 1 ? ': no account has this login name, email or name, and none has a similar one.' : ': no account has these login names, emails or names, or similar ones.') : null,
+    h('p', { class: 'muted small nf-advice' }, advice.join(' '))));
+}
+
+// issues sums up names that did not resolve: not-found ones with what to
+// try next, ambiguous ones each with their candidates to pick from.
+function issues(results, pick, info) {
+  const missingRows = results.filter((p) => p.status === 'notFound');
+  const missing = missingRows.map((p) => p.query);
   const failed = results.filter((p) => p.status === 'error');
   const ambiguous = results.filter((p) => p.status === 'ambiguous');
   const found = results.length - missing.length - failed.length - ambiguous.length;
   if (!missing.length && !failed.length && !ambiguous.length) return null;
   return h('div', { class: 'bulk-issues' }, ...nodes(
     h('div', { class: 'callout warn' }, `${found} of ${plural(results.length, 'name')} matched. `,
-      ...nodes(missing.length ? [h('b', null, missing.join(', ')), missing.length === 1 ? ' wasn’t found. ' : ' weren’t found. '] : null,
+      ...nodes(missing.length ? `${plural(missing.length, 'name')} not found. ` : null,
         failed.length ? `${failed.length} couldn’t be read: ${failed.map((p) => `${p.query} (${p.error})`).join('; ')}. ` : null)),
+    notFoundBlock(missingRows, pick, info),
     ambiguous.map((p) => h('div', { class: 'pick' },
       h('div', null, h('b', null, p.query), ` matches ${p.matches.length} accounts${p.truncated ? ' or more' : ''}. Which one?`),
       h('ul', null, p.matches.map((o) => h('li', null,
@@ -119,6 +143,7 @@ function matrix(pivot, results) {
     h('div', { class: 'table-scroll' }, h('table', { class: 'pivot', 'aria-label': 'Groups by person' },
       h('thead', null, h('tr', null, h('th', { class: 'pick-cell' }, h('span', { class: 'sr-only' }, 'Select')), h('th', null, 'Group'),
         people.map((p) => h('th', { class: 'person' }, entryLink(p.matches[0].dn, p.matches[0].name),
+          p.matchedBy === 'proxyAddresses' ? h('div', { class: 'muted small', title: `Found by the email alias ${p.query} (proxyAddresses)` }, 'by email alias') : null,
           p.matches[0].disabled ? h('div', null, h('span', { class: 'status off' }, 'disabled')) : null,
           p.truncated ? h('div', { class: 'muted small', title: 'A safety limit was hit; this person may be in more groups' }, 'incomplete') : null)))),
       tbody)),
@@ -152,7 +177,7 @@ export function renderBulk(el, info) {
       if (!current()) return;
       const pivot = pivotGroups(res.people);
       const gcWarn = gcPeopleWarning(info, pivot.people.map((p) => p.matches[0]));
-      out.replaceChildren(...nodes(issues(res.people, pick), gcWarn ? h('div', { class: 'callout warn' }, gcWarn) : null,
+      out.replaceChildren(...nodes(issues(res.people, pick, info), gcWarn ? h('div', { class: 'callout warn' }, gcWarn) : null,
         pivot.people.length ? matrix(pivot, res.people) : null));
     } catch (err) {
       if (current()) out.replaceChildren(errorBox(err));

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/AndreaYC/ldap-console/internal/ldapclient"
 	"github.com/go-ldap/ldap/v3"
@@ -40,9 +41,20 @@ type PersonGroups struct {
 	Query     string       `json:"query"`
 	Status    NameStatus   `json:"status"`
 	Matches   []Object     `json:"matches,omitempty"`
+	MatchedBy string       `json:"matchedBy,omitempty"` // the attribute the name equals, e.g. proxyAddresses
 	Groups    []Membership `json:"groups,omitempty"`
 	Truncated bool         `json:"truncated,omitempty"`
 	Error     string       `json:"error,omitempty"`
+	NotFound  *NotFound    `json:"notFound,omitempty"`
+}
+
+// NotFound explains a name that matched no account: where it was looked
+// for, accounts with a similar name, and other domains the directory
+// pointed to instead of answering for them, where the account may be.
+type NotFound struct {
+	Searched    string   `json:"searched"`
+	Suggestions []Object `json:"suggestions,omitempty"`
+	Elsewhere   []string `json:"elsewhere,omitempty"`
 }
 
 // BulkResult answers GroupsOfMany, one row per input name in input order.
@@ -51,7 +63,19 @@ type BulkResult struct {
 }
 
 // nameAttrs are compared exactly (case-insensitively) with each input name.
+// On AD an email is also compared with proxyAddresses, where Exchange keeps
+// every address a mailbox receives as "smtp:alias@domain" ("SMTP:" marks
+// the primary one), so an alias finds its account too.
 var nameAttrs = []string{"sAMAccountName", "userPrincipalName", "mail", "uid", "cn", "displayName"}
+
+const (
+	proxyAddresses = "proxyAddresses"
+	// maxSuggestions is how many similar accounts a not-found name gets.
+	maxSuggestions = 5
+	// maxSuggestLookups bounds the extra searches one bulk lookup runs
+	// for not-found names.
+	maxSuggestLookups = 20
+)
 
 // accountFilter limits name matches to accounts: AD users and computers,
 // inetOrgPerson and posixAccount entries. Groups are never people.
@@ -71,14 +95,20 @@ func (s *Service) GroupsOfMany(ctx context.Context, names []string) (BulkResult,
 		return BulkResult{}, err
 	}
 	out := BulkResult{People: make([]PersonGroups, len(names))}
+	lookups := 0 // suggestion searches run so far
 	sem := make(chan struct{}, bulkConcurrency)
 	var wg sync.WaitGroup
 	for i, name := range names {
 		p := &out.People[i]
-		p.Query, p.Matches, p.Truncated = name, matches[i].objects, matches[i].truncated
+		p.Query, p.Matches, p.Truncated, p.MatchedBy = name, matches[i].objects, matches[i].truncated, matches[i].matchedBy
 		switch len(p.Matches) {
 		case 0:
 			p.Status = NameNotFound
+			p.NotFound = &NotFound{Searched: s.base, Elsewhere: matches[i].referrals}
+			if lookups < maxSuggestLookups {
+				lookups++
+				p.NotFound.Suggestions = s.suggest(ctx, name)
+			}
 			continue
 		case 1:
 		default:
@@ -104,7 +134,9 @@ func (s *Service) GroupsOfMany(ctx context.Context, names []string) (BulkResult,
 
 type nameMatches struct {
 	objects   []Object
+	matchedBy string // the attribute the name equals on the first match
 	truncated bool
+	referrals []string // other domains the directory pointed to while searching
 }
 
 // resolveNames returns the accounts matching each name, in input order.
@@ -139,37 +171,40 @@ func (s *Service) resolveNames(ctx context.Context, names []string) ([]nameMatch
 				for _, a := range nameAttrs {
 					f.WriteString("(" + a + "=" + v + ")")
 				}
+				if s.isAD && strings.Contains(key, "@") {
+					f.WriteString("(" + proxyAddresses + "=smtp:" + v + ")")
+				}
 			}
 			byKey[key] = append(byKey[key], i)
 		}
 		f.WriteString("))")
 		res, err := s.dir.Search(ctx, ldapclient.Query{
 			Base: s.base, Scope: ldap.ScopeWholeSubtree, Filter: f.String(),
-			Attrs: slices.Concat(objectAttrs, []string{"mail", "userPrincipalName"}), Limit: nameChunkLimit,
+			Attrs: slices.Concat(objectAttrs, []string{"mail", "userPrincipalName", proxyAddresses}), Limit: nameChunkLimit,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("resolve names: %w", err)
 		}
 		for _, e := range res.Entries {
-			hit := map[string]bool{}
-			for _, a := range nameAttrs {
-				for _, v := range e.GetAttributeValues(a) {
-					hit[strings.ToLower(v)] = true
-				}
-			}
+			hit := nameValues(e)
 			for key, idxs := range byKey {
-				if !hit[key] {
+				attr, ok := hit[key]
+				if !ok {
 					continue
 				}
 				o := toObject(e)
 				for _, i := range idxs {
+					if len(out[i].objects) == 0 {
+						out[i].matchedBy = attr
+					}
 					out[i].objects = append(out[i].objects, o)
 				}
 			}
 		}
-		if res.Truncated {
-			for _, i := range chunk {
-				out[i].truncated = true
+		for _, i := range chunk {
+			out[i].truncated = out[i].truncated || res.Truncated
+			if len(out[i].objects) == 0 {
+				out[i].referrals = res.Referrals
 			}
 		}
 	}
@@ -185,6 +220,78 @@ func isAccount(e *ldap.Entry) bool {
 		}
 	}
 	return false
+}
+
+// nameValues maps each lower-cased name an entry answers to onto the
+// attribute holding it; proxyAddresses count only as smtp: addresses,
+// without the prefix.
+func nameValues(e *ldap.Entry) map[string]string {
+	hit := map[string]string{}
+	add := func(v, attr string) {
+		if _, seen := hit[v]; !seen {
+			hit[v] = attr
+		}
+	}
+	for _, a := range nameAttrs {
+		for _, v := range e.GetAttributeValues(a) {
+			add(strings.ToLower(v), a)
+		}
+	}
+	for _, v := range e.GetAttributeValues(proxyAddresses) {
+		if typ, addr, ok := strings.Cut(v, ":"); ok && strings.EqualFold(typ, "smtp") {
+			add(strings.ToLower(addr), proxyAddresses)
+		}
+	}
+	return hit
+}
+
+// suggest finds accounts whose name contains the most telling part of a
+// name that matched nothing exactly: "thomas.wiesend@example.eu" looks for
+// "wiesend". It returns nil when there is no such part, or on any error:
+// suggestions are a courtesy, never a reason to fail the lookup.
+func (s *Service) suggest(ctx context.Context, name string) []Object {
+	word := telling(name)
+	if word == "" {
+		return nil
+	}
+	v := ldap.EscapeFilter(word)
+	var f strings.Builder
+	f.WriteString("(&" + accountFilter + "(|")
+	for _, a := range nameAttrs {
+		f.WriteString("(" + a + "=*" + v + "*)")
+	}
+	f.WriteString("))")
+	res, err := s.dir.Search(ctx, ldapclient.Query{
+		Base: s.base, Scope: ldap.ScopeWholeSubtree, Filter: f.String(), Attrs: objectAttrs, Limit: maxSuggestions,
+	})
+	if err != nil {
+		return nil
+	}
+	out := make([]Object, 0, len(res.Entries))
+	for _, e := range res.Entries {
+		out = append(out, toObject(e))
+	}
+	return out
+}
+
+// telling is the longest word of a name's login part, at least three
+// letters: of an email only what comes before the @, since the domain is
+// shared by everyone in it.
+func telling(name string) string {
+	key := loginKey(name)
+	if local, _, ok := strings.Cut(key, "@"); ok {
+		key = local
+	}
+	best := ""
+	for _, w := range strings.FieldsFunc(key, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+		if len([]rune(w)) > len([]rune(best)) {
+			best = w
+		}
+	}
+	if len([]rune(best)) < 3 {
+		return ""
+	}
+	return best
 }
 
 // loginKey is the value compared with the naming attributes: DOMAIN\login
