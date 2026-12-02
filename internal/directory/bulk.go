@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/AndreaYC/ldap-console/internal/ldapclient"
@@ -77,6 +78,10 @@ const (
 	maxSuggestLookups = 20
 )
 
+// suggestTimeout bounds one suggestion search: an unindexed substring
+// search can be slow on a large directory. A variable for tests.
+var suggestTimeout = 5 * time.Second
+
 // accountFilter limits name matches to accounts: AD users and computers,
 // inetOrgPerson and posixAccount entries. Groups are never people.
 const accountFilter = "(|(objectClass=person)(objectClass=inetOrgPerson)(objectClass=posixAccount))"
@@ -95,7 +100,7 @@ func (s *Service) GroupsOfMany(ctx context.Context, names []string) (BulkResult,
 		return BulkResult{}, err
 	}
 	out := BulkResult{People: make([]PersonGroups, len(names))}
-	lookups := 0 // suggestion searches run so far
+	var missing []*PersonGroups // not found, in input order
 	sem := make(chan struct{}, bulkConcurrency)
 	var wg sync.WaitGroup
 	for i, name := range names {
@@ -105,10 +110,7 @@ func (s *Service) GroupsOfMany(ctx context.Context, names []string) (BulkResult,
 		case 0:
 			p.Status = NameNotFound
 			p.NotFound = &NotFound{Searched: s.base, Elsewhere: matches[i].referrals}
-			if lookups < maxSuggestLookups {
-				lookups++
-				p.NotFound.Suggestions = s.suggest(ctx, name)
-			}
+			missing = append(missing, p)
 			continue
 		case 1:
 		default:
@@ -126,6 +128,19 @@ func (s *Service) GroupsOfMany(ctx context.Context, names []string) (BulkResult,
 			}
 			p.Status, p.Matches, p.Groups = NameFound, []Object{res.Subject}, res.Items
 			p.Truncated = p.Truncated || res.Truncated
+		}()
+	}
+	wg.Wait()
+
+	// Suggestions are a courtesy: they run only once every found name has
+	// its groups, so slow ones cannot use up the deadline those need, and
+	// suggest bounds each one's time.
+	for _, p := range missing[:min(len(missing), maxSuggestLookups)] {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			p.NotFound.Suggestions = s.suggest(ctx, p.Query)
 		}()
 	}
 	wg.Wait()
@@ -254,6 +269,8 @@ func (s *Service) suggest(ctx context.Context, name string) []Object {
 	if word == "" {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, suggestTimeout)
+	defer cancel()
 	v := ldap.EscapeFilter(word)
 	var f strings.Builder
 	f.WriteString("(&" + accountFilter + "(|")

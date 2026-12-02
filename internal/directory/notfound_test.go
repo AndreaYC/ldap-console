@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/AndreaYC/ldap-console/internal/ldapclient"
 	"github.com/AndreaYC/ldap-console/internal/ldaptest"
@@ -153,5 +154,50 @@ func TestTellingPicksTheLongestWordOfTheLoginPart(t *testing.T) {
 		if got := telling(in); got != want {
 			t.Errorf("telling(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// slowSuggestions stalls every substring search, as an unindexed one can on
+// a large directory, until its context ends.
+type slowSuggestions struct{ Searcher }
+
+func (s slowSuggestions) Search(ctx context.Context, q ldapclient.Query) (ldapclient.Result, error) {
+	if strings.Contains(q.Filter, "=*") && !strings.Contains(q.Filter, "objectClass=*") {
+		<-ctx.Done()
+		return ldapclient.Result{}, ctx.Err()
+	}
+	return s.Searcher.Search(ctx, q)
+}
+
+func TestSlowSuggestionsDoNotCostFoundNamesTheirGroups(t *testing.T) {
+	defer func(d time.Duration) { suggestTimeout = d }(suggestTimeout)
+	suggestTimeout = 50 * time.Millisecond
+	srv := ldaptest.Start(t, withMailbox())
+	c, err := ldapclient.New(context.Background(), ldapclient.Config{URL: srv.URL, BindDN: withMailbox().BindDN, Password: withMailbox().Password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	s := New(slowSuggestions{c}, ldaptest.BaseDN, true)
+
+	// Not-found names come first, so suggesting inline would stall the
+	// found name's group walk past the request's deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	res, err := s.GroupsOfMany(ctx, []string{"nobody-one", "nobody-two", "nobody-three", "carol"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := res.People[3]; p.Status != NameFound || p.Error != "" {
+		t.Errorf("carol = %s %q, want found", p.Status, p.Error)
+	}
+	for _, p := range res.People[:3] {
+		if p.Status != NameNotFound || p.NotFound == nil || p.NotFound.Suggestions != nil {
+			t.Errorf("%s = %s %+v", p.Query, p.Status, p.NotFound)
+		}
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("took %v: each suggestion should give up after %v", d, suggestTimeout)
 	}
 }
