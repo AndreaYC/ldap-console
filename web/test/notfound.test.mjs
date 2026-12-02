@@ -27,3 +27,16 @@ test('plain AD suggests the Global Catalog; other servers suggest checking the b
   assert.match(notFoundAdvice(ad, { searched: 'DC=corp,DC=example' }).at(-1), /another AD domain/);
   assert.match(notFoundAdvice({ isAD: false, url: 'ldap://ldap.example:389' }, { searched: 'dc=example,dc=org' }).at(-1), /outside this search base/);
 });
+
+test('a base narrowed to an OU is named, and comes before any forest-wide advice', () => {
+  const nf = { searched: 'OU=Engineering,DC=corp,DC=example' };
+  for (const info of [ad, gc]) {
+    const lines = notFoundAdvice(info, nf);
+    assert.equal(lines[0], 'Looked only in Engineering (CORP.EXAMPLE).');
+    assert.match(lines[1], /elsewhere in CORP\.EXAMPLE are not searched.*Base DN/);
+    assert.doesNotMatch(lines.join(' '), /no account|Global Catalog/);
+  }
+  const ref = notFoundAdvice(ad, { ...nf, elsewhere: ['ldap://eu.corp.example/DC=eu,DC=corp,DC=example'] });
+  assert.match(ref.at(-1), /other domains \(eu\.corp\.example\)/);
+  assert.equal(notFoundAdvice({ isAD: false }, { searched: 'ou=people,dc=example,dc=org' })[0], 'Looked only in people (EXAMPLE.ORG).');
+});
