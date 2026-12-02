@@ -3,6 +3,7 @@ package ldapclient
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -23,9 +24,21 @@ type Query struct {
 const DefaultLimit = 5000
 
 // Result holds search entries; Truncated is set when Limit cut it short.
+// Referrals are the continuation references the server sent instead of
+// entries it does not hold, e.g. AD pointing at a child domain: matching
+// entries may exist there.
 type Result struct {
 	Entries   []*ldap.Entry
 	Truncated bool
+	Referrals []string
+}
+
+func (r *Result) addReferrals(refs []string) {
+	for _, ref := range refs {
+		if !slices.Contains(r.Referrals, ref) {
+			r.Referrals = append(r.Referrals, ref)
+		}
+	}
 }
 
 // Search runs a paged search, so servers that cap result sizes (AD: 1000)
@@ -59,6 +72,7 @@ func (c *Client) searchPaged(ctx context.Context, conn *ldap.Conn, q Query) (Res
 		if isLimitError(err) && page != nil {
 			// The server's own size/admin limit cut us off: keep what arrived.
 			res.Entries = append(res.Entries, page.Entries...)
+			res.addReferrals(page.Referrals)
 			res.Truncated = true
 			if len(res.Entries) > q.Limit {
 				res.Entries = res.Entries[:q.Limit]
@@ -69,6 +83,7 @@ func (c *Client) searchPaged(ctx context.Context, conn *ldap.Conn, q Query) (Res
 			return Result{}, err
 		}
 		res.Entries = append(res.Entries, page.Entries...)
+		res.addReferrals(page.Referrals)
 		cookie := pagingCookie(page)
 		if len(res.Entries) >= q.Limit {
 			res.Truncated = len(res.Entries) > q.Limit || len(cookie) > 0

@@ -6,6 +6,7 @@ import { renderLoginTest } from './logintest.js';
 import { renderBulk } from './bulk.js';
 import { renderAppLogin } from './applogin.js';
 import { hostOf } from './format.js';
+import { useConnection } from './explain.js';
 
 const main = document.getElementById('main');
 let info;
@@ -80,6 +81,7 @@ function renderConn(el) {
 async function start() {
   try {
     info = await api.info();
+    useConnection(info);
   } catch (err) {
     main.replaceChildren(h('div', { class: 'page' }, errorBox(err)));
     return;

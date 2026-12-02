@@ -1,6 +1,14 @@
 import { api } from './api.js';
 import { h, nodes, kindBadge, entryLink, errorBox, loading, rdnValue, claim } from './dom.js';
 import { blockers, valuesFor } from './explaintree.js';
+import { notFoundAdvice } from './notfound.js';
+
+let connection; // the console's connection info, for advice about where else to look
+
+// useConnection tells explanations which server they are about.
+export function useConnection(info) {
+  connection = info;
+}
 
 const maxValues = 8;
 
@@ -37,8 +45,14 @@ function treeNode(node, values, name) {
 // compact folds the full condition tree, for places that lead with the answer.
 function renderExplanation(res, recheck, compact) {
   if (res.status === 'notFound') {
-    return h('div', { class: 'summary warn' }, h('span', { class: 'mark' }, '!'),
-      `No account has the login name, email, name or full path (DN) ${res.query}`);
+    const similar = res.notFound?.suggestions || [];
+    return h('div', null, ...nodes(
+      h('div', { class: 'summary warn' }, h('span', { class: 'mark' }, '!'),
+        `No account has the login name, email, name or full path (DN) ${res.query}`),
+      similar.length ? h('div', { class: 'explain-similar' }, 'Did you mean:',
+        h('ul', { class: 'step-items' }, similar.map((o) => h('li', null, kindBadge(o.kind), entryLink(o.dn, o.name),
+          h('span', { class: 'muted mono' }, o.dn), h('button', { type: 'button', onclick: () => recheck(o.dn) }, 'Check this one'))))) : null,
+      h('p', { class: 'muted small' }, notFoundAdvice(connection, res.notFound).join(' '))));
   }
   if (res.status === 'ambiguous') {
     return h('div', null,

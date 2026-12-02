@@ -24,9 +24,10 @@ var ErrFilterTooLarge = fmt.Errorf("the filter has more than %d parts; explain a
 // Explanation says whether one account matches a filter, and why: every
 // part of the filter with the server's own answer for that account.
 type Explanation struct {
-	Query   string     `json:"query"`
-	Status  NameStatus `json:"status"`
-	Matches []Object   `json:"matches,omitempty"` // the account, or the candidates when ambiguous
+	Query    string     `json:"query"`
+	Status   NameStatus `json:"status"`
+	Matches  []Object   `json:"matches,omitempty"` // the account, or the candidates when ambiguous
+	NotFound *NotFound  `json:"notFound,omitempty"`
 
 	Filter string        `json:"filter,omitempty"` // with placeholders filled in
 	Base   string        `json:"base,omitempty"`
@@ -68,6 +69,7 @@ func (s *Service) Explain(ctx context.Context, who, filter, base string) (Explan
 	switch out.Matches = matches[0].objects; len(out.Matches) {
 	case 0:
 		out.Status = NameNotFound
+		out.NotFound = &NotFound{Searched: s.base, Elsewhere: matches[0].referrals, Suggestions: s.suggest(ctx, who)}
 		return out, nil
 	case 1:
 		out.Status = NameFound

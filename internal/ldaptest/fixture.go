@@ -75,6 +75,12 @@ func CorpAD() Config {
 		group(CycleBDN, "2006", CycleADN, AliceDN),
 		NewEntry(WS01DN, "objectClass", "top", "objectClass", "user", "objectClass", "computer", "cn", "WS01"),
 	}
+	// Alice has an Exchange mailbox: her .eu address exists only as an alias.
+	for _, e := range entries {
+		if e.DN == AliceDN {
+			e.Attrs["proxyAddresses"] = []string{"SMTP:alice@corp.local", "smtp:alice.chen@example.eu"}
+		}
+	}
 	linkMemberOf(entries)
 
 	root := NewEntry("",

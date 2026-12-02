@@ -461,3 +461,10 @@ table.pivot td.cell { text-align: center; }
 .m-none { width: 6px; height: 6px; border-radius: 50%; background: var(--border); }
 .mark-legend { display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: 12px; }
 .mark-legend > span { display: inline-flex; gap: 6px; align-items: center; }
+
+/* names that matched no account */
+.not-found { display: flex; flex-direction: column; gap: 10px; }
+.nf-row ul { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.nf-row li { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.nf-advice { margin: 0; }
+.explain-similar { margin: 8px 0; }
